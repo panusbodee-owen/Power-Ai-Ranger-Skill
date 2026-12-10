@@ -2,14 +2,140 @@
 """แดชบอร์ด: python3 ~/.ai-team/dash.py  แล้วเปิด http://localhost:8790
 อ่าน/เขียนเฉพาะ seats/catalog/plan — ไม่เคย select api_key ออกมา
 POST ป้องกัน CSRF: ต้องมี Host/Origin เป็น localhost:8790 และ header X-Dash"""
-import json, os, re, subprocess, sys, time
+import json, os, re, subprocess, sys, threading, time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse
-from team import submit, parse_flow, role_skill, db, setting, seat_set, seat_undo, seat_add, catalog_test, set_position, valid_base_url, remote_models, import_models, MODES, PRESETS
+from team import submit, parse_flow, role_skill, db, setting, seat_set, seat_undo, seat_add, catalog_test, set_position, valid_base_url, remote_models, import_models, call as team_call, MODES, PRESETS
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 PORT = int(os.environ.get("AI_TEAM_PORT", 8790))
 OK_HOSTS = {f"localhost:{PORT}", f"127.0.0.1:{PORT}"}
+MISSIONS = []
+MISSIONS_LOCK = threading.Lock()
+
+
+def _pick_head_seat(c):
+    """เลือกช่องที่เป็น Head (ลำดับ: ag -> seat4 -> opencode -> ช่องแรกที่มีโมเดล)"""
+    avail = [r[0] for r in c.execute("select name from seats where catalog is not null order by rowid")]
+    for pref in ("ag", "seat4", "opencode", "seat6", "seat3"):
+        if pref in avail:
+            return pref
+    return avail[0] if avail else None
+
+
+def _extract_json(text):
+    m = re.search(r"\{[\s\S]*\}", text or "")
+    if not m:
+        return None
+    try:
+        return json.loads(m.group(0))
+    except Exception:
+        return None
+
+
+def _run_head_mission(mission):
+    """เวิร์กโฟลว์ Head: คิดแผน -> แตกงานย่อย -> แจกทีมทำ -> ติดตาม -> สรุปผล"""
+    c = db()
+    job = mission["job"]
+    goal = mission["goal"]
+    review = mission["review"]
+    head_seat = mission["head_seat"]
+    try:
+        plan_prompt = (
+            "คุณคือ Head ของทีม AI หน้าที่ของคุณคือแตกเป้าหมายของผู้ใช้เป็นงานย่อย 2 ชิ้นที่ชัดเจน ไม่ซ้ำซ้อน และให้ลูกทีมทำขนานกันได้\n"
+            "ตอบกลับเป็น JSON ล้วนเท่านั้น (ห้ามมีคำอธิบายนอก JSON) ตามรูปแบบนี้:\n"
+            '{"summary_plan":"สรุปแผนสั้นๆ 1 ประโยคภาษาไทย","subtasks":[{"title":"ชื่องานย่อยสั้นๆ","role":"maker","brief":"คำสั่งละเอียดพร้อมรูปแบบผลลัพธ์"}]}\n'
+            f"เป้าหมายของผู้ใช้: {goal}"
+        )
+        ok, reply = team_call(c, head_seat, plan_prompt, job=job,
+                              role_ov="คุณคือ Head ของทีม AI แตกงานเป็น JSON ที่ชัดเจนและปฏิบัติได้จริง")
+        parsed = _extract_json(reply) if ok else None
+        subtasks = (parsed or {}).get("subtasks") if isinstance(parsed, dict) else None
+        if not isinstance(subtasks, list) or not subtasks:
+            subtasks = [
+                {"title": "ออกแบบและร่างงานหลัก", "role": "maker", "brief": f"ทำงานหลักตามเป้าหมายนี้ให้ครบถ้วน กระชับ พร้อมใช้งานจริง:\n{goal}"},
+                {"title": "ตรวจจุดเสี่ยงและเคสทดสอบ", "role": "tester", "brief": f"ออกแบบเช็กลิสต์ตรวจสอบ เคสขอบ และข้อควรระวังสำหรับงานนี้:\n{goal}"},
+            ]
+            summary_plan = "แตกงานเป็น 2 ส่วน: ร่างงานหลัก + ตรวจจุดเสี่ยงและเคสทดสอบ"
+        else:
+            subtasks = subtasks[:3]
+            summary_plan = str(parsed.get("summary_plan") or f"แตกงานเป็น {len(subtasks)} ชิ้นย่อย")
+
+        with MISSIONS_LOCK:
+            mission["stage"] = "dispatching"
+            mission["summary_plan"] = summary_plan
+            mission["plan"] = []
+            mission["updated"] = time.time()
+
+        tids = []
+        for idx, st in enumerate(subtasks):
+            role = str(st.get("role") or "maker").strip()
+            if role not in ("maker", "analyst", "tester", "senior_pd", "translator", "cleaner"):
+                role = "maker"
+            title = str(st.get("title") or f"งานย่อย {idx + 1}")[:60]
+            brief = str(st.get("brief") or goal).strip()
+            if review:
+                fl = parse_flow(f"{role}@@makers>reviewer@@reviewers")
+                tid = submit(c, brief, None, job, None, fl, 1)
+            else:
+                tid = submit(c, brief, "@makers", job, None, None, 0, role)
+            tids.append(tid)
+            with MISSIONS_LOCK:
+                mission["plan"].append({"task_id": tid, "title": title, "role": role, "status": "queued", "seat": None})
+
+        c.execute("insert into notes(t,job,text) values(?,?,?)",
+                  (time.time(), job, f"Head ({head_seat}) แตกงาน {len(tids)} ชิ้น: {summary_plan}"))
+        c.commit()
+        start_worker()
+
+        with MISSIONS_LOCK:
+            mission["stage"] = "working"
+            mission["updated"] = time.time()
+
+        # ติดตามจนงานย่อยทุกชิ้นเสร็จ (สูงสุด 300 วินาที)
+        deadline = time.time() + 300
+        while time.time() < deadline:
+            rows = c.execute(
+                f"select id,status,used_seat from tasks where id in ({','.join('?' for _ in tids)})",
+                tids
+            ).fetchall()
+            rmap = {r[0]: (r[1], r[2]) for r in rows}
+            all_done = True
+            with MISSIONS_LOCK:
+                for p in mission["plan"]:
+                    st_val, used = rmap.get(p["task_id"], ("queued", None))
+                    p["status"] = st_val
+                    p["seat"] = used
+                    if st_val in ("queued", "running"):
+                        all_done = False
+                mission["updated"] = time.time()
+            if all_done:
+                break
+            time.sleep(2)
+
+        with MISSIONS_LOCK:
+            mission["stage"] = "summarizing"
+            mission["updated"] = time.time()
+
+        done_rows = c.execute(
+            f"select id,status,used_seat,substr(result,1,300),error from tasks where id in ({','.join('?' for _ in tids)}) order by id",
+            tids
+        ).fetchall()
+        ok_n = sum(1 for r in done_rows if r[1] == "done")
+        seats_used = sorted({r[2] for r in done_rows if r[2]})
+        summary = f"Head สรุปผล ({ok_n}/{len(tids)} ผ่าน): ทีม {', '.join(seats_used) or '-'} ทำงานเสร็จแล้ว คลิกที่ชื่องานเพื่ออ่านรายงานฉบับเต็ม"
+        c.execute("insert into notes(t,job,text) values(?,?,?)", (time.time(), job, summary))
+        c.commit()
+
+        with MISSIONS_LOCK:
+            mission["summary"] = summary
+            mission["stage"] = "done"
+            mission["updated"] = time.time()
+    except Exception as e:
+        with MISSIONS_LOCK:
+            mission["stage"] = "error"
+            mission["error"] = str(e)[:200]
+            mission["updated"] = time.time()
 
 
 def worker_running():
@@ -134,8 +260,13 @@ def state():
     gateways = [dict(name=n, base_url=u, host=host(u), has_key=bool(k), models=sum(1 for x in catalog if x["gateway"] == n))
                 for n, u, k in c.execute("select name,base_url,api_key from gateways")]
     queue = dict(c.execute("select status,count(*) from tasks group by status").fetchall())
-    busy = [dict(seat=ag, job=jb, since=t) for ag, jb, t in c.execute("select agent,job,t from audit where reply is null and blocked is null and t>? order by t", (time.time() - 300,))]  # เรียกโมเดลค้างอยู่ (เกิน 300 วิ ถือว่าหมดเวลา)
-    return dict(agents=agents, seats=seats, catalog=catalog, plan=plan, queue=queue, busy=busy, training=training_state(c), rank=rank_state(c), gateways=gateways, presets=PRESETS, roles=roles, tasks=tasks, audit=audit, notes=notes,
+    busy = [dict(seat=ag, job=jb, since=t, brief=(br or "")[:120], model=md)
+            for ag, jb, t, br, md in c.execute("select agent,job,t,brief,model from audit where reply is null and blocked is null and t>? order by t", (time.time() - 300,))]  # เรียกโมเดลค้างอยู่ (เกิน 300 วิ ถือว่าหมดเวลา)
+    active_tasks = [dict(id=i, job=j, status=st, seat=u, brief=(br or "")[:110], flow=fl, created=cr)
+                    for i, j, st, u, br, fl, cr in c.execute("select id,job,status,used_seat,brief,flow,created from tasks where status in ('queued','running') order by id desc limit 20")]
+    with MISSIONS_LOCK:
+        missions = [dict(m, plan=[dict(p) for p in m.get("plan", [])]) for m in MISSIONS[:8]]
+    return dict(agents=agents, seats=seats, catalog=catalog, plan=plan, queue=queue, busy=busy, active_tasks=active_tasks, missions=missions, training=training_state(c), rank=rank_state(c), gateways=gateways, presets=PRESETS, roles=roles, tasks=tasks, audit=audit, notes=notes,
                 can_undo=bool(c.execute("select 1 from seat_log limit 1").fetchone()), worker=worker_running(), jobstats=job_stats(c),
                 taskinfo={i: dict(created=cr, finished=fi) for i, cr, fi in c.execute("select id,created,finished from tasks order by id desc limit 60")})
 
@@ -183,6 +314,22 @@ def act(path, b):
         c.execute("insert or replace into settings values('n',?)", (str(n),))
         c.execute("insert or replace into settings values('mode',?)", (mode,))
         c.commit()
+    elif path == "/api/head_submit":
+        goal = str(b.get("brief") or b.get("goal") or "").strip()
+        if len(goal) < 5:
+            raise ValueError("เขียนเป้าหมายให้ยาวกว่านี้หน่อยครับ")
+        head_seat = _pick_head_seat(c)
+        if not head_seat:
+            raise ValueError("ยังไม่มีช่องทีมที่พร้อมเป็น Head")
+        job = (str(b.get("job") or "").strip() or "head-" + re.sub(r"[^a-zA-Z0-9ก-๙_-]+", "-", goal[:24]).strip("-") or f"head-{int(time.time())}")
+        mid = f"m-{int(time.time()*1000)}"
+        mission = dict(id=mid, job=job, goal=goal, head_seat=head_seat, review=bool(b.get("review", True)),
+                       stage="planning", summary_plan="", plan=[], summary="", error="", started=time.time(), updated=time.time())
+        with MISSIONS_LOCK:
+            MISSIONS.insert(0, mission)
+            del MISSIONS[15:]
+        threading.Thread(target=_run_head_mission, args=(mission,), daemon=True).start()
+        return {"ok": True, "mission_id": mid, "job": job, "head_seat": head_seat}
     elif path == "/api/submit":
         brief = str(b.get("brief") or "").strip()
         if len(brief) < 5:

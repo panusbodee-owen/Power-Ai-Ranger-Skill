@@ -2,7 +2,7 @@
 """ทีม AI ใต้ Claude (Head): gateways -> catalog (โมเดล) -> seats (ช่องทีม)
   add SEAT --base-url URL --model M [--title T] [--role R]   ทางลัด: สร้าง gateway+catalog+seat (key ถามแบบซ่อน/env AI_TEAM_KEY)
   connect openai|gemini|xai|groq|openrouter|nvidia [--filter F] [--seat S]   ต่อผู้ให้บริการสำเร็จรูป (key: env AI_TEAM_KEY_<NAME> หรือถามแบบซ่อน)
-  connect codex-cli|agy-cli|claude-cli|gemini-cli|vibe-cli [--model M] [--seat S]   ใช้ CLI ที่ล็อกอินแพ็กเกจไว้แล้วเป็นลูกทีม (ไม่ใช้ API key)
+  connect codex-cli|agy-cli|claude-cli|gemini-cli|vibe-cli|opencode-cli [--model M] [--seat S]   ใช้ CLI ที่ล็อกอินแพ็กเกจไว้แล้วเป็นลูกทีม (ไม่ใช้ API key)
   presets                                            รายชื่อผู้ให้บริการสำเร็จรูป
   gateway add|ls | catalog add|ls|import|test|price|remove | seat ls|add|set|clear|remove|undo
   plan [set --n N --mode best-of-n|vote|split]      ค่าที่ผู้ใช้เลือกในแดชบอร์ด
@@ -176,14 +176,15 @@ def setting(c, k, d=None):
 
 # ลูกทีมผ่าน CLI บนเครื่อง (ใช้โควตาแพ็กเกจที่ผู้ใช้ล็อกอินไว้ ไม่ใช้ API key)
 # ทุกตัวรันในโฟลเดอร์ว่างชั่วคราว โหมดอ่านอย่างเดียว/ไม่อนุมัติเครื่องมือ และไม่เก็บ session
+os.environ["PATH"] = os.environ.get("PATH", "") + os.pathsep + os.path.expanduser("~/.local/bin") + os.pathsep + os.path.expanduser("~/.opencode/bin") + os.pathsep + "/Applications/OpenCode.app/Contents/Resources"  # vibe/uv/opencode ติดตั้งที่นี่
 CLI_TOOLS = {
-    "codex":  {"title": "Codex CLI (บัญชี ChatGPT)", "bin": "codex", "login": "codex login"},
-    "gemini": {"title": "Gemini CLI (บัญชี Google)", "bin": "gemini", "login": "gemini (ล็อกอินครั้งแรกในเทอร์มินัล)"},
-    "claude": {"title": "Claude Code (บัญชี Claude)", "bin": "claude", "login": "claude (ล็อกอินครั้งแรกในเทอร์มินัล)"},
-    "agy":    {"title": "Antigravity CLI (บัญชี Google)", "bin": "agy", "login": "agy (ล็อกอินครั้งแรกในเทอร์มินัล)"},
-    "vibe":   {"title": "Mistral Vibe CLI (คีย์ Mistral ใน Keychain)", "bin": "vibe", "login": "vibe --setup"},
+    "codex":    {"title": "Codex CLI (บัญชี ChatGPT)", "bin": "codex", "login": "codex login"},
+    "gemini":   {"title": "Gemini CLI (บัญชี Google)", "bin": "gemini", "login": "gemini (ล็อกอินครั้งแรกในเทอร์มินัล)"},
+    "claude":   {"title": "Claude Code (บัญชี Claude)", "bin": "claude", "login": "claude (ล็อกอินครั้งแรกในเทอร์มินัล)"},
+    "agy":      {"title": "Antigravity CLI (บัญชี Google)", "bin": "agy", "login": "agy (ล็อกอินครั้งแรกในเทอร์มินัล)"},
+    "vibe":     {"title": "Mistral Vibe CLI (คีย์ Mistral ใน Keychain)", "bin": "vibe", "login": "vibe --setup"},
+    "opencode": {"title": "OpenCode CLI", "bin": "opencode" if shutil.which("opencode") else "opencode-cli", "login": "opencode auth login"},
 }
-os.environ["PATH"] = os.environ.get("PATH", "") + os.pathsep + os.path.expanduser("~/.local/bin")  # vibe/uv ติดตั้งที่นี่
 
 
 def codex_models():
@@ -209,6 +210,8 @@ def cli_argv(tool, model, outfile, prompt):
         return ["agy", "--mode", "plan", "--sandbox", "--print-timeout", "280s"] + ([] if dflt else ["--model", model]) + ["-p=" + prompt], None
     if tool == "vibe":  # headless, โหมดถาม, เปิดเฉพาะ read_file, จำกัดรอบ/เวลา
         return ["vibe", "--agent", "ask", "--enabled-tools", "read_file", "--max-turns", "4", "--time-limit", "270"] + ([] if dflt else ["--model", model]) + ["-p", prompt], None
+    if tool == "opencode":  # headless, โหมด plan (อ่านอย่างเดียว), archived ไม่รก session list
+        return [CLI_TOOLS["opencode"]["bin"], "run", "--archived", "--agent", "plan", "--format", "json"] + ([] if dflt else ["--model", model]) + [prompt], None
     raise RuntimeError(f"ไม่รู้จัก CLI '{tool}'")
 
 
@@ -228,6 +231,23 @@ def chat_cli(tool, model, role, brief, timeout=300):
             lines = [l for l in (p.stderr + "\n" + p.stdout).splitlines() if l.strip() and not l.lstrip().startswith("at ") and "figma" not in l]
             key = [l for l in lines if re.search(r"(?i)error|not supported|not set|ineligible", l)]
             raise RuntimeError(f"{tool} exit {p.returncode}: " + ((key or lines or [""])[-1].strip()[:200]))
+        if tool == "opencode":
+            parts = []
+            tok_in = tok_out = tok_r = 0
+            for line in p.stdout.splitlines():
+                line = line.strip()
+                if not line.startswith("{"): continue
+                try: ev = json.loads(line)
+                except Exception: continue
+                if ev.get("type") == "text":
+                    t_ = (ev.get("part") or {}).get("text")
+                    if t_: parts.append(t_)
+                elif ev.get("type") == "step_finish":
+                    tk = (ev.get("part") or {}).get("tokens") or {}
+                    tok_in += int(tk.get("input") or 0); tok_out += int(tk.get("output") or 0); tok_r += int(tk.get("reasoning") or 0)
+            if tok_in or tok_out:
+                routing.tl.usage = {"prompt_tokens": tok_in, "completion_tokens": tok_out, "reasoning_tokens": tok_r}
+            return "".join(parts).strip() if parts else p.stdout.strip()
         text = open(out, encoding="utf-8").read() if os.path.exists(out) else p.stdout
         return text.strip()
 
