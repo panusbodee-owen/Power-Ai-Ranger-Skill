@@ -277,6 +277,23 @@ input:focus, select:focus { border-color: var(--blue); box-shadow: 0 0 0 2px col
   padding: 8px 12px; border-radius: 12px; background: var(--bg); font-size: 13px;
 }
 
+/* Live Dispatch Flow Graph */
+.graph-wrap {
+  background: var(--bg); border-radius: 16px; padding: 12px;
+  overflow-x: auto; position: relative;
+}
+.graph-svg { width: 100%; min-width: 540px; height: auto; display: block; }
+.g-edge { fill: none; stroke-linecap: round; transition: stroke-opacity .2s, stroke-width .2s; }
+.g-edge.active { stroke-dasharray: 7 5; animation: gflow 1.1s linear infinite; }
+@keyframes gflow { to { stroke-dashoffset: -24; } }
+.g-node { cursor: pointer; transition: opacity .2s; }
+.g-node rect.box { transition: stroke .2s, stroke-width .2s, filter .2s; }
+.g-node.busy rect.box { filter: drop-shadow(0 0 8px color-mix(in srgb, #1e8e3e 45%, transparent)); }
+.g-node.head-busy rect.box { filter: drop-shadow(0 0 8px color-mix(in srgb, #1a73e8 50%, transparent)); }
+.g-legend { display: flex; align-items: center; gap: 14px; flex-wrap: wrap; font-size: 12px; color: var(--subtle); }
+.g-leg { display: inline-flex; align-items: center; gap: 6px; }
+.g-line { width: 18px; height: 3px; border-radius: 99px; display: inline-block; }
+
 /* Live Team Board */
 .live-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(210px, 1fr)); gap: 10px; }
 .lcard {
@@ -457,6 +474,22 @@ input:focus, select:focus { border-color: var(--blue); box-shadow: 0 0 0 2px col
       <div class="card">
         <div class="card-h">
           <div>
+            <h2 class="card-t">ผังการสั่งงานสด (Dispatch Flow)</h2>
+            <div class="sub">เส้นทาง Head → ผู้ทำ → ผู้ตรวจ (คลิกที่โหนดเพื่อโฟกัสเส้นทาง · เส้นวิ่งเมื่อกำลังทำงาน)</div>
+          </div>
+          <div class="g-legend">
+            <span class="g-leg"><span class="g-line" style="background:var(--blue)"></span>Head สั่งงาน</span>
+            <span class="g-leg"><span class="g-line" style="background:#1e8e3e"></span>ส่งตรวจผ่านสูง</span>
+            <span class="g-leg"><span class="g-line" style="background:#f9ab00"></span>มีแก้รอบ</span>
+            <span id="graphFocus" class="pill" style="display:none"></span>
+          </div>
+        </div>
+        <div class="graph-wrap" id="flowGraph"></div>
+      </div>
+
+      <div class="card">
+        <div class="card-h">
+          <div>
             <h2 class="card-t">ทีมกำลังทำอะไรอยู่ (Live)</h2>
             <div class="sub">อัปเดตสถานะลูกทีมทุกคนและคิวงานอัตโนมัติทุก 3 วินาที</div>
           </div>
@@ -556,6 +589,7 @@ let S = null;
 let openJobs = new Set();
 let tab = 'work';
 let dispatchMode = 'head';
+let selectedNode = null;
 let reportCache = {};
 
 $('#modeSeg').onclick = e => {
@@ -692,8 +726,11 @@ function renderWork() {
     $('#missionBox').innerHTML = '';
   }
 
-  // Render Live Team Activity Grid
   const busyMap = Object.fromEntries(S.busy.map(b => [b.seat, b]));
+  // Render Live Dispatch Flow Graph (SVG)
+  renderFlowGraph(busyMap);
+
+  // Render Live Team Activity Grid
   const activeOnly = S.seats.filter(s => s.model);
   $('#liveSummary').textContent = busyN ? `กำลังทำงาน ${busyN} คน` : `พร้อมรับงาน ${activeOnly.length} คน`;
   $('#liveSummary').className = 'pill ' + (busyN ? 'ok' : '');
@@ -786,6 +823,153 @@ function renderWork() {
       ${bodyHtml}
     </div>`;
   }).join('');
+}
+
+function renderFlowGraph(busyMap) {
+  const host = $('#flowGraph');
+  if (!host || !S) return;
+  const active = S.seats.filter(s => s.model);
+  const headName = active.find(s => s.name === 'ag')?.name || active[0]?.name || 'head';
+  const reviewers = active.filter(s => s.position === 'reviewer' && s.name !== headName);
+  const revSet = new Set(reviewers.map(r => r.name));
+  const makers = active.filter(s => s.name !== headName && !revSet.has(s.name));
+  // Ensure at least one reviewer column item if none marked
+  const colM = makers.length ? makers : active.filter(s => s.name !== headName);
+  const colR = reviewers;
+
+  const W = 860;
+  const nodeW = 190, nodeH = 46, gapY = 12, padY = 26;
+  const rows = Math.max(colM.length, colR.length, 3);
+  const H = Math.max(250, padY * 2 + rows * nodeH + (rows - 1) * gapY);
+
+  const pos = {};
+  // Column 1: Head (centered vertically)
+  const headX = 24, headY = Math.round((H - 64) / 2);
+  pos['__head__'] = { x: headX, y: headY, w: 176, h: 64, id: headName, label: 'Head', sub: headName, kind: 'head' };
+
+  // Column 2: Makers
+  const mX = 305;
+  const mTot = colM.length * nodeH + Math.max(0, colM.length - 1) * gapY;
+  const mStart = Math.round((H - mTot) / 2);
+  colM.forEach((s, i) => {
+    pos[s.name] = { x: mX, y: mStart + i * (nodeH + gapY), w: nodeW, h: nodeH, id: s.name, label: s.name, sub: s.position || 'maker', kind: 'maker', seat: s };
+  });
+
+  // Column 3: Reviewers
+  const rX = 635;
+  const rTot = colR.length * nodeH + Math.max(0, colR.length - 1) * gapY;
+  const rStart = Math.round((H - rTot) / 2);
+  colR.forEach((s, i) => {
+    pos[s.name] = { x: rX, y: rStart + i * (nodeH + gapY), w: nodeW, h: nodeH, id: s.name, label: s.name, sub: 'reviewer', kind: 'reviewer', seat: s };
+  });
+
+  // Build Maker -> Reviewer stats from task traces
+  const pairs = new Map();
+  for (const tk of (S.tasks || [])) {
+    const tr = tk.trace || [];
+    for (let i = 0; i < tr.length - 1; i++) {
+      const a = tr[i], b = tr[i + 1];
+      if (!a.seat || !b.seat || a.seat === b.seat) continue;
+      const from = a.seat === headName ? '__head__' : a.seat;
+      const to = b.seat === headName ? '__head__' : b.seat;
+      if (!pos[from] || !pos[to]) continue;
+      const k = from + '>' + to;
+      const e = pairs.get(k) || { from, to, n: 0, pass: 0 };
+      e.n++;
+      if (b.verdict === 'pass') e.pass++;
+      pairs.set(k, e);
+    }
+  }
+
+  // Head mission active status
+  const activeMission = (S.missions || []).find(m => !['done', 'error'].includes(m.stage));
+  const headBusy = Boolean(busyMap[headName] || activeMission);
+  const missionSeats = new Set((activeMission?.plan || []).map(p => p.seat).filter(Boolean));
+
+  const curve = (a, b) => {
+    const x1 = a.x + a.w, y1 = a.y + a.h / 2;
+    const x2 = b.x, y2 = b.y + b.h / 2;
+    const dx = Math.max(45, (x2 - x1) * 0.48);
+    return `M ${x1} ${y1} C ${x1 + dx} ${y1}, ${x2 - dx} ${y2}, ${x2} ${y2}`;
+  };
+
+  let edgesSvg = '';
+  const sel = selectedNode;
+  const dim = (a, b) => sel && sel !== a && sel !== b;
+
+  // 1) Head -> Makers edges
+  for (const s of colM) {
+    const a = pos['__head__'], b = pos[s.name];
+    const isAct = Boolean(busyMap[s.name] || missionSeats.has(s.name));
+    const faded = dim('__head__', s.name);
+    const stroke = isAct ? 'var(--blue)' : 'var(--line)';
+    const op = faded ? 0.14 : (isAct ? 0.95 : 0.72);
+    const sw = isAct ? 2.8 : 1.5;
+    edgesSvg += `<path class="g-edge ${isAct ? 'active' : ''}" d="${curve(a, b)}" stroke="${stroke}" stroke-opacity="${op}" stroke-width="${sw}"><title>Head → ${esc(s.name)}${isAct ? ' (กำลังทำงาน)' : ''}</title></path>`;
+  }
+
+  // 2) Makers -> Reviewers edges (from real history + default subtle connections if empty)
+  const maxN = Math.max(1, ...[...pairs.values()].map(p => p.n));
+  if (pairs.size) {
+    for (const p of pairs.values()) {
+      if (p.from === '__head__') continue;
+      const a = pos[p.from], b = pos[p.to];
+      if (!a || !b || a.x >= b.x) continue;
+      const rate = p.n ? p.pass / p.n : 1;
+      const isAct = Boolean(busyMap[p.to] && (busyMap[p.from] || missionSeats.has(p.from)));
+      const faded = dim(p.from, p.to);
+      const stroke = isAct ? 'var(--blue)' : rate >= 0.7 ? '#1e8e3e' : '#f9ab00';
+      const sw = (1.6 + 3.2 * (p.n / maxN)).toFixed(1);
+      const op = faded ? 0.12 : (isAct ? 0.95 : 0.72);
+      edgesSvg += `<path class="g-edge ${isAct ? 'active' : ''}" d="${curve(a, b)}" stroke="${stroke}" stroke-opacity="${op}" stroke-width="${sw}"><title>${esc(p.from)} → ${esc(p.to)}: ส่งตรวจ ${p.n} ครั้ง · ผ่าน ${Math.round(rate * 100)}%</title></path>`;
+    }
+  } else {
+    for (const m of colM.slice(0, 4)) {
+      for (const r of colR) {
+        const faded = dim(m.name, r.name);
+        edgesSvg += `<path class="g-edge" d="${curve(pos[m.name], pos[r.name])}" stroke="var(--line)" stroke-opacity="${faded ? 0.12 : 0.45}" stroke-width="1.3"/>`;
+      }
+    }
+  }
+
+  // Column labels
+  let labelsSvg = `
+    <text x="${headX + 4}" y="16" font-size="11" font-weight="600" fill="var(--subtle)">1. HEAD</text>
+    <text x="${mX + 4}" y="16" font-size="11" font-weight="600" fill="var(--subtle)">2. ผู้ทำ (MAKERS)</text>
+    ${colR.length ? `<text x="${rX + 4}" y="16" font-size="11" font-weight="600" fill="var(--subtle)">3. ผู้ตรวจ (REVIEWERS)</text>` : ''}
+  `;
+
+  // Render Nodes
+  let nodesSvg = '';
+  for (const [key, n] of Object.entries(pos)) {
+    const isBusy = key === '__head__' ? headBusy : Boolean(busyMap[n.id]);
+    const isSel = sel === key;
+    const isDim = sel && !isSel && !((key === '__head__' && pos[sel]?.kind === 'maker') || (sel === '__head__' && n.kind === 'maker') || pairs.has(sel + '>' + key) || pairs.has(key + '>' + sel));
+    const c = key === '__head__' ? '#1a73e8' : col(n.id);
+    const stroke = isSel ? 'var(--blue)' : isBusy ? (key === '__head__' ? 'var(--blue)' : '#1e8e3e') : 'var(--line)';
+    const sw = isSel || isBusy ? 2.2 : 1.2;
+    const cls = `g-node ${isBusy ? (key === '__head__' ? 'head-busy' : 'busy') : ''}`;
+    const avY = n.y + n.h / 2;
+    const subTxt = isBusy ? (busyMap[n.id]?.job || activeMission?.job || 'กำลังทำงาน...') : n.sub;
+    nodesSvg += `<g class="${cls}" data-gnode="${esc(key)}" opacity="${isDim ? 0.35 : 1}">
+      <rect class="box" x="${n.x}" y="${n.y}" width="${n.w}" height="${n.h}" rx="${key === '__head__' ? 16 : 12}" fill="var(--surface)" stroke="${stroke}" stroke-width="${sw}"/>
+      <circle cx="${n.x + 22}" cy="${avY}" r="${key === '__head__' ? 14 : 12}" fill="${c}"/>
+      <text x="${n.x + 22}" y="${avY + 4}" text-anchor="middle" font-size="${key === '__head__' ? 12 : 11}" font-weight="700" fill="#fff">${key === '__head__' ? '★' : esc(n.label[0].toUpperCase())}</text>
+      <text x="${n.x + 44}" y="${n.y + (key === '__head__' ? 27 : 20)}" font-size="13" font-weight="600" fill="var(--text)">${esc(n.label)}</text>
+      <text x="${n.x + 44}" y="${n.y + (key === '__head__' ? 45 : 35)}" font-size="11" fill="${isBusy ? (key === '__head__' ? 'var(--blue)' : '#1e8e3e') : 'var(--subtle)'}">${esc(subTxt.slice(0, 20))}</text>
+      ${isBusy ? `<circle cx="${n.x + n.w - 14}" cy="${n.y + 14}" r="4.5" fill="${key === '__head__' ? '#1a73e8' : '#1e8e3e'}"/>` : ''}
+    </g>`;
+  }
+
+  host.innerHTML = `<svg class="graph-svg" viewBox="0 0 ${W} ${H}" role="img" aria-label="ผังการสั่งงานทีม AI">${labelsSvg}${edgesSvg}${nodesSvg}</svg>`;
+
+  const gf = $('#graphFocus');
+  if (sel && pos[sel]) {
+    gf.style.display = 'inline-flex';
+    gf.textContent = `โฟกัส: ${pos[sel].label} (คลิกซ้ำเพื่อล้าง)`;
+  } else {
+    gf.style.display = 'none';
+  }
 }
 
 function renderTeam() {
@@ -916,6 +1100,12 @@ $('#jSearch').oninput = () => {
 };
 
 document.addEventListener('click', async e => {
+  const gn = e.target.closest('[data-gnode]');
+  if (gn) {
+    const k = gn.dataset.gnode;
+    selectedNode = selectedNode === k ? null : k;
+    return renderWork();
+  }
   const tj = e.target.closest('[data-toggle-job]');
   if (tj) {
     const job = tj.dataset.toggleJob;
